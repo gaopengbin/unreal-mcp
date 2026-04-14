@@ -193,32 +193,34 @@ TSharedPtr<FJsonObject> FUnrealMCPBlueprintCommands::HandleAddComponentToBluepri
     // Create the component - dynamically find the component class by name
     UClass* ComponentClass = nullptr;
 
-    // Try to find the class with exact name first
-    ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentType);
-    
-    // If not found, try with "Component" suffix
+    // Helper lambda: find class and verify it's a component
+    auto TryFindComponent = [](const FString& Name) -> UClass* {
+        UClass* C = FindFirstObject<UClass>(*Name, EFindFirstObjectOptions::NativeFirst);
+        return (C && C->IsChildOf(UActorComponent::StaticClass())) ? C : nullptr;
+    };
+
+    // Try exact name
+    ComponentClass = TryFindComponent(ComponentType);
+
+    // Try with "Component" suffix
     if (!ComponentClass && !ComponentType.EndsWith(TEXT("Component")))
     {
-        FString ComponentTypeWithSuffix = ComponentType + TEXT("Component");
-        ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithSuffix);
+        ComponentClass = TryFindComponent(ComponentType + TEXT("Component"));
     }
-    
-    // If still not found, try with "U" prefix
+
+    // Try with "U" prefix
     if (!ComponentClass && !ComponentType.StartsWith(TEXT("U")))
     {
-        FString ComponentTypeWithPrefix = TEXT("U") + ComponentType;
-        ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithPrefix);
-        
+        ComponentClass = TryFindComponent(TEXT("U") + ComponentType);
+
         // Try with both prefix and suffix
         if (!ComponentClass && !ComponentType.EndsWith(TEXT("Component")))
         {
-            FString ComponentTypeWithBoth = TEXT("U") + ComponentType + TEXT("Component");
-            ComponentClass = FindObject<UClass>(ANY_PACKAGE, *ComponentTypeWithBoth);
+            ComponentClass = TryFindComponent(TEXT("U") + ComponentType + TEXT("Component"));
         }
     }
-    
-    // Verify that the class is a valid component type
-    if (!ComponentClass || !ComponentClass->IsChildOf(UActorComponent::StaticClass()))
+
+    if (!ComponentClass)
     {
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Unknown component type: %s"), *ComponentType));
     }

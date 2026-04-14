@@ -3,6 +3,8 @@
 #include "Editor.h"
 #include "EditorViewportClient.h"
 #include "LevelEditorViewport.h"
+#include "LevelEditor.h"
+#include "SLevelViewport.h"
 #include "ImageUtils.h"
 #include "HighResScreenshot.h"
 #include "Engine/GameViewportClient.h"
@@ -16,6 +18,7 @@
 #include "Engine/SpotLight.h"
 #include "Camera/CameraActor.h"
 #include "Components/StaticMeshComponent.h"
+#include "RenderingThread.h"
 #include "EditorSubsystem.h"
 #include "Subsystems/EditorActorSubsystem.h"
 #include "Engine/Blueprint.h"
@@ -420,12 +423,13 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleSpawnBlueprintActor(cons
     FString Root      = TEXT("/Game/Blueprints/");
     FString AssetPath = Root + BlueprintName;
 
-    if (!FPackageName::DoesPackageExist(AssetPath))
-    {
-        return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint '%s' not found – it must reside under /Game/Blueprints"), *BlueprintName));
-    }
-
     UBlueprint* Blueprint = LoadObject<UBlueprint>(nullptr, *AssetPath);
+    if (!Blueprint)
+    {
+        // Also try with full path suffix
+        FString AssetPathFull = AssetPath + TEXT(".") + BlueprintName;
+        Blueprint = LoadObject<UBlueprint>(nullptr, *AssetPathFull);
+    }
     if (!Blueprint)
     {
         return FUnrealMCPCommonUtils::CreateErrorResponse(FString::Printf(TEXT("Blueprint not found: %s"), *BlueprintName));
@@ -505,7 +509,19 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleFocusViewport(const TSha
     }
 
     // Get the active viewport
-    FLevelEditorViewportClient* ViewportClient = (FLevelEditorViewportClient*)GEditor->GetActiveViewport()->GetClient();
+    // Get viewport from LevelEditor module (same as screenshot)
+    FLevelEditorViewportClient* ViewportClient = nullptr;
+    FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
+    TSharedPtr<SLevelViewport> ActiveLVP = LevelEditorModule.GetFirstActiveLevelViewport();
+    if (ActiveLVP.IsValid())
+    {
+        ViewportClient = &ActiveLVP->GetLevelViewportClient();
+    }
+    // Fallback to active viewport
+    if (!ViewportClient && GEditor && GEditor->GetActiveViewport())
+    {
+        ViewportClient = (FLevelEditorViewportClient*)GEditor->GetActiveViewport()->GetClient();
+    }
     if (!ViewportClient)
     {
         return FUnrealMCPCommonUtils::CreateErrorResponse(TEXT("Failed to get active viewport"));
@@ -575,22 +591,80 @@ TSharedPtr<FJsonObject> FUnrealMCPEditorCommands::HandleTakeScreenshot(const TSh
         FilePath += TEXT(".png");
     }
 
-    // Get the active viewport
-    if (GEditor && GEditor->GetActiveViewport())
+    // Use the LevelEditor module to get the ACTUAL visible viewport
+    FViewport* BestViewport = nullptr;
+    FEditorViewportClient* BestClient = nullptr;
+
+    // Method 1: Get the first active level viewport from LevelEditor module
+    FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
+    TSharedPtr<SLevelViewport> ActiveLevelViewport = LevelEditor.GetFirstActiveLevelViewport();
+    if (ActiveLevelViewport.IsValid())
     {
-        FViewport* Viewport = GEditor->GetActiveViewport();
-        TArray<FColor> Bitmap;
-        FIntRect ViewportRect(0, 0, Viewport->GetSizeXY().X, Viewport->GetSizeXY().Y);
-        
-        if (Viewport->ReadPixels(Bitmap, FReadSurfaceDataFlags(), ViewportRect))
+        FLevelEditorViewportClient& VPClient = ActiveLevelViewport->GetLevelViewportClient();
+        if (VPClient.Viewport)
         {
-            TArray<uint8> CompressedBitmap;
-            FImageUtils::CompressImageArray(Viewport->GetSizeXY().X, Viewport->GetSizeXY().Y, Bitmap, CompressedBitmap);
+            BestViewport = VPClient.Viewport;
+            BestClient = &VPClient;
+            FIntPoint Size = BestViewport->GetSizeXY();
+            UE_LOG(LogTemp, Display, TEXT("MCPScreenshot: Using LevelEditor active viewport %dx%d perspective=%d"), 
+                Size.X, Size.Y, VPClient.IsPerspective());
+        }
+    }
+
+    // Method 2: Fallback to iterate all viewport clients
+    if (!BestViewport)
+    {
+        int32 BestArea = 0;
+        for (FEditorViewportClient* VPClient : GEditor->GetAllViewportClients())
+        {
+            if (VPClient && VPClient->Viewport && VPClient->IsPerspective())
+            {
+                FIntPoint Size = VPClient->Viewport->GetSizeXY();
+                int32 Area = Size.X * Size.Y;
+                UE_LOG(LogTemp, Display, TEXT("MCPScreenshot: Found perspective viewport %dx%d (area=%d)"), Size.X, Size.Y, Area);
+                if (Area > BestArea)
+                {
+                    BestArea = Area;
+                    BestViewport = VPClient->Viewport;
+                    BestClient = VPClient;
+                }
+            }
+        }
+    }
+
+    // Method 3: absolute fallback
+    if (!BestViewport && GEditor && GEditor->GetActiveViewport())
+    {
+        BestViewport = GEditor->GetActiveViewport();
+    }
+
+    if (BestViewport)
+    {
+        FIntPoint VPSize = BestViewport->GetSizeXY();
+        UE_LOG(LogTemp, Display, TEXT("MCPScreenshot: Selected viewport %dx%d"), VPSize.X, VPSize.Y);
+
+        // Just read what the editor has already rendered - no explicit Draw()
+        // UE's editor render loop keeps the viewport buffer up to date
+        TArray<FColor> Bitmap;
+        FIntRect ViewportRect(0, 0, VPSize.X, VPSize.Y);
+        
+        if (BestViewport->ReadPixels(Bitmap, FReadSurfaceDataFlags(), ViewportRect))
+        {
+            // Fix alpha: UE viewport render target often has alpha=0, force opaque
+            for (FColor& Pixel : Bitmap)
+            {
+                Pixel.A = 255;
+            }
+
+            TArray64<uint8> CompressedBitmap;
+            FImageUtils::PNGCompressImageArray(VPSize.X, VPSize.Y, Bitmap, CompressedBitmap);
             
             if (FFileHelper::SaveArrayToFile(CompressedBitmap, *FilePath))
             {
                 TSharedPtr<FJsonObject> ResultObj = MakeShared<FJsonObject>();
                 ResultObj->SetStringField(TEXT("filepath"), FilePath);
+                ResultObj->SetNumberField(TEXT("width"), VPSize.X);
+                ResultObj->SetNumberField(TEXT("height"), VPSize.Y);
                 return ResultObj;
             }
         }

@@ -259,7 +259,7 @@ def register_editor_tools(mcp: FastMCP):
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
 
-    # @mcp.tool() commented out because it's buggy
+    @mcp.tool()
     def focus_viewport(
         ctx: Context,
         target: str = None,
@@ -365,5 +365,33 @@ def register_editor_tools(mcp: FastMCP):
             error_msg = f"Error spawning blueprint actor: {e}"
             logger.error(error_msg)
             return {"success": False, "message": error_msg}
+
+    @mcp.tool()
+    def take_screenshot(
+        ctx: Context,
+        filepath: str,
+    ) -> Dict[str, Any]:
+        """Take a screenshot of the current Unreal Editor viewport.
+        
+        Args:
+            ctx: The MCP context
+            filepath: Absolute path to save the PNG screenshot (e.g. 'G:/screenshots/scene.png')
+            
+        Returns:
+            Dict with filepath, width, and height of the captured image
+        """
+        from unreal_mcp_server import get_unreal_connection
+        
+        try:
+            unreal = get_unreal_connection()
+            if not unreal:
+                return {"success": False, "message": "Failed to connect to Unreal Engine"}
+            
+            response = unreal.send_command("take_screenshot", {"filepath": filepath})
+            return response or {"success": False, "message": "No response"}
+            
+        except Exception as e:
+            logger.error(f"Error taking screenshot: {e}")
+            return {"status": "error", "message": str(e)}
 
     logger.info("Editor tools registered successfully")
